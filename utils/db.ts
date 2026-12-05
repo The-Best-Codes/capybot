@@ -63,6 +63,8 @@ export function db(): Database {
   mkdirSync(DATA_DIR, { recursive: true });
   const database = new Database(path.join(DATA_DIR, "capybot.db"), { create: true, strict: true });
   database.exec("PRAGMA journal_mode = WAL;");
+  // Safe with WAL (no corruption on crash) and avoids an fsync per analytics insert.
+  database.exec("PRAGMA synchronous = NORMAL;");
   database.exec("PRAGMA busy_timeout = 5000;");
   database.exec(SCHEMA);
 
