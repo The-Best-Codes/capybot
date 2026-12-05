@@ -2,46 +2,42 @@ import { generateText, tool } from "ai";
 import { z } from "zod";
 import { attachmentModel } from "../../../clients/ai";
 import { logger } from "../../logger";
+import { readLimited, safeFetch } from "./safeFetch";
 
-function detectMediaType(url: string, providedMediaType?: string): string {
-  try {
-    if (providedMediaType && providedMediaType !== "application/octet-stream") {
-      return providedMediaType;
-    }
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
-    const urlPath = url.split("?")[0];
-    const extension = urlPath.split(".").pop()?.toLowerCase();
+const DEFAULT_PROMPT =
+  "Give a very verbose description of this attachment. Describe all visible elements, content, and any other notable details.";
 
-    const extensionMap: Record<string, string> = {
-      // Images
-      png: "image/png",
-      jpg: "image/jpeg",
-      jpeg: "image/jpeg",
-      gif: "image/gif",
-      webp: "image/webp",
-      bmp: "image/bmp",
-      svg: "image/svg+xml",
-      // Documents
-      pdf: "application/pdf",
-      // Text
-      txt: "text/plain",
-      md: "text/markdown",
-      json: "application/json",
-      xml: "application/xml",
-      // Video
-      mp4: "video/mp4",
-      webm: "video/webm",
-      // Audio
-      mp3: "audio/mpeg",
-      wav: "audio/wav",
-      ogg: "audio/ogg",
-    };
+const EXTENSION_MEDIA_TYPES: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  pdf: "application/pdf",
+  txt: "text/plain",
+  md: "text/markdown",
+  json: "application/json",
+  xml: "application/xml",
+  mp4: "video/mp4",
+  webm: "video/webm",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+};
 
-    return extensionMap[extension || ""] || "image/png";
-  } catch (error) {
-    logger.error("Error detecting media type", error);
-    return "image/png";
-  }
+function usable(mediaType: string | null | undefined): string | undefined {
+  const base = mediaType?.split(";")[0]?.trim().toLowerCase();
+  return base && base !== "application/octet-stream" ? base : undefined;
+}
+
+/** Caller's hint, then the server's Content-Type, then the URL's extension, then image/png. */
+function detectMediaType(url: string, provided?: string, served?: string | null): string {
+  const extension = new URL(url).pathname.split(".").pop()?.toLowerCase() ?? "";
+  return usable(provided) ?? usable(served) ?? EXTENSION_MEDIA_TYPES[extension] ?? "image/png";
 }
 
 export const createGetAttachmentDescriptionTool = () =>
@@ -63,11 +59,12 @@ export const createGetAttachmentDescriptionTool = () =>
     }),
     execute: async ({ url, mediaType, customPrompt }) => {
       try {
-        const defaultPrompt =
-          "Give a very verbose description of this attachment. Describe all visible elements, content, and any other notable details.";
-        const prompt = customPrompt || defaultPrompt;
-
-        const detectedMediaType = detectMediaType(url, mediaType);
+        const response = await safeFetch(url, { signal: AbortSignal.timeout(30000) });
+        if (!response.ok) {
+          await response.body?.cancel();
+          return { success: false, error: `HTTP ${response.status} ${response.statusText}` };
+        }
+        const data = await readLimited(response, MAX_ATTACHMENT_BYTES);
 
         const result = await generateText({
           model: attachmentModel,
@@ -75,14 +72,11 @@ export const createGetAttachmentDescriptionTool = () =>
             {
               role: "user",
               content: [
-                {
-                  type: "text",
-                  text: prompt,
-                },
+                { type: "text", text: customPrompt || DEFAULT_PROMPT },
                 {
                   type: "file",
-                  data: url,
-                  mediaType: detectedMediaType,
+                  data,
+                  mediaType: detectMediaType(url, mediaType, response.headers.get("content-type")),
                 },
               ],
             },
@@ -90,10 +84,7 @@ export const createGetAttachmentDescriptionTool = () =>
           maxOutputTokens: 2048,
         });
 
-        return {
-          success: true,
-          summary: result.text,
-        };
+        return { success: true, summary: result.text };
       } catch (error) {
         logger.error("Error generating attachment description:", error);
         return {

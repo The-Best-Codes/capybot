@@ -1,8 +1,11 @@
-import { ChatInputCommandInteraction, MessageFlags, SlashCommandBuilder } from "discord.js";
-import { toolCallStore } from "../utils/db/toolCallsDb";
-import { requireDevAuth } from "../utils/auth/devCommandGuard";
+import { MessageFlags, SlashCommandBuilder } from "discord.js";
+import { requireDev } from "../utils/auth/guard";
+import { defineCommand, parseMessageId } from "../utils/commands";
+import { toolCallStore } from "../utils/toolCalls";
 
-export default {
+const DISCORD_LIMIT = 1900;
+
+export default defineCommand({
   data: new SlashCommandBuilder()
     .setName("dev_toolcalls")
     .setDescription("Get tool calls for a message")
@@ -15,60 +18,43 @@ export default {
         .setRequired(false),
     ),
 
-  async execute(data: { interaction: ChatInputCommandInteraction }) {
-    const interaction = data.interaction;
-
-    const isAuthed = await requireDevAuth(interaction);
-    if (!isAuthed) return;
-
+  async execute(interaction) {
+    if (!(await requireDev(interaction))) return;
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-    let messageId;
-    const messageIdRaw = interaction.options.getString("message_id");
-
-    if (messageIdRaw) {
-      try {
-        const messageUrl = new URL(messageIdRaw as string);
-        messageId = messageUrl.pathname.split("/").pop();
-      } catch {
-        messageId = messageIdRaw;
-      }
-    } else {
-      const messages = await interaction.channel?.messages.fetch({ limit: 1 });
-      messageId = messages?.first()?.id;
-    }
+    const raw = interaction.options.getString("message_id");
+    const messageId = raw
+      ? parseMessageId(raw)
+      : (await interaction.channel?.messages.fetch({ limit: 1 }).catch(() => null))?.first()?.id;
 
     if (!messageId) {
       await interaction.editReply("Could not determine message ID.");
       return;
     }
 
-    const toolCalls = await toolCallStore.get(messageId);
-
+    const toolCalls = toolCallStore.get(messageId);
     if (toolCalls.length === 0) {
       await interaction.editReply("No tool calls found for this message.");
       return;
     }
 
+    const json = (value: unknown) => `\`\`\`json\n${JSON.stringify(value, null, 2)}\`\`\``;
     const response = toolCalls
-      .map((toolCall, index) => {
-        return `**${index + 1}. ${toolCall.toolName}**${toolCall.isError ? " ❌" : ""}\n\`\`\`json\n${JSON.stringify(toolCall.input, null, 2)}\`\`\`${toolCall.output ? `\n**Output:**\n\`\`\`json\n${JSON.stringify(toolCall.output, null, 2)}\`\`\`` : ""}${toolCall.error ? `\n**Error:** ${toolCall.error}` : ""}`;
+      .map((call, i) => {
+        let text = `**${i + 1}. ${call.toolName}**${call.isError ? " ❌" : ""}\n${json(call.input)}`;
+        if (call.output) text += `\n**Output:**\n${json(call.output)}`;
+        if (call.error) text += `\n**Error:** ${String(call.error)}`;
+        return text;
       })
       .join("\n\n");
 
-    if (response.length > 1900) {
-      let truncated = response.substring(0, 1900);
-
-      const codeBlockCount = (truncated.match(/```/g) || []).length;
-      if (codeBlockCount % 2 === 1) {
-        truncated += "\n```";
-      }
-
-      truncated += "\n[...truncated]";
-      await interaction.editReply(truncated);
+    if (response.length <= DISCORD_LIMIT) {
+      await interaction.editReply(response);
       return;
     }
 
-    await interaction.editReply(response);
+    let truncated = response.slice(0, DISCORD_LIMIT);
+    if ((truncated.match(/```/g) ?? []).length % 2 === 1) truncated += "\n```";
+    await interaction.editReply(`${truncated}\n[...truncated]`);
   },
-};
+});

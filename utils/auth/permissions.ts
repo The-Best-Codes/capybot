@@ -17,20 +17,11 @@ export const PERMISSION_DESCRIPTIONS: Record<DevPermission, string> = {
   view_dashboard: "Allow viewing the analytics dashboard",
 };
 
-export const ALL_PERMISSIONS: DevPermission[] = [
-  "dm",
-  "dev_slash_commands",
-  "manual_message",
-  "summarize",
-  "view_dashboard",
-];
+export const ALL_PERMISSIONS = Object.keys(PERMISSION_DESCRIPTIONS) as DevPermission[];
 
 export function hasPermission(
   permissions: DevPermission[] | undefined,
   permission: DevPermission,
 ): boolean {
-  if (!permissions || permissions.length === 0) {
-    return false;
-  }
-  return permissions.includes(permission);
+  return permissions?.includes(permission) ?? false;
 }

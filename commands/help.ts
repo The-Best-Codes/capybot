@@ -1,11 +1,10 @@
-import { ChatInputCommandInteraction, SlashCommandBuilder } from "discord.js";
+import { SlashCommandBuilder } from "discord.js";
+import { defineCommand } from "../utils/commands";
 
-export default {
+export default defineCommand({
   data: new SlashCommandBuilder().setName("help").setDescription("Learn how to use CapyBot"),
 
-  async execute(data: { interaction: ChatInputCommandInteraction }) {
-    const interaction = data.interaction;
-
+  async execute(interaction) {
     await interaction.reply(
       "**CapyBot help**\n" +
         "CapyBot is a Discord AI bot that responds when you mention it, reply to it, or continue a recent conversation with it.\n" +
@@ -13,4 +12,4 @@ export default {
         "Some features, like DMs, may require extra permission.",
     );
   },
-};
+});

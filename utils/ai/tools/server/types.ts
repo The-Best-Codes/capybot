@@ -1,4 +1,4 @@
-import type { GuildChannel, GuildMember, Message, ThreadChannel, User } from "discord.js";
+import type { GuildChannel, GuildMember, Message, ThreadChannel } from "discord.js";
 import { ChannelType } from "discord.js";
 
 export interface SerializedMessage {
@@ -222,19 +222,5 @@ export function serializeUser(member: GuildMember): SerializedUser {
     roles,
     rolesString: roles.join(" "),
     joinedAt: member.joinedAt?.toISOString() ?? null,
-  };
-}
-
-export function serializeBasicUser(user: User): SerializedUser {
-  return {
-    id: user.id,
-    username: user.username,
-    displayName: user.displayName,
-    discriminator: user.discriminator,
-    isBot: user.bot,
-    nickname: null,
-    roles: [],
-    rolesString: "",
-    joinedAt: null,
   };
 }

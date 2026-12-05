@@ -1,11 +1,10 @@
-import { ChatInputCommandInteraction, SlashCommandBuilder } from "discord.js";
+import { SlashCommandBuilder } from "discord.js";
+import { defineCommand } from "../utils/commands";
 
-export default {
+export default defineCommand({
   data: new SlashCommandBuilder().setName("ping").setDescription("Check CapyBot status"),
 
-  async execute(data: { interaction: ChatInputCommandInteraction }) {
-    const interaction = data.interaction;
-
+  async execute(interaction) {
     const uptimeSeconds = Math.floor(process.uptime());
     const uptime = `${Math.floor(uptimeSeconds / 3600)}h ${Math.floor((uptimeSeconds % 3600) / 60)}m`;
 
@@ -13,4 +12,4 @@ export default {
       `Pong! 🟢\nLatency: **${interaction.client.ws.ping}ms**\nUptime: **${uptime}**`,
     );
   },
-};
+});

@@ -2,6 +2,9 @@ import { tool } from "ai";
 import { z } from "zod";
 import TurndownService from "turndown";
 import { logger } from "../../logger";
+import { readLimited, safeFetch } from "./safeFetch";
+
+const MAX_PAGE_BYTES = 10 * 1024 * 1024;
 
 const turndown = new TurndownService({
   headingStyle: "atx",
@@ -79,9 +82,8 @@ export const createBrowseWebTool = () =>
     }),
     execute: async ({ url, format, limit, offset }) => {
       try {
-        const response = await fetch(url, {
+        const response = await safeFetch(url, {
           headers: browserHeaders,
-          redirect: "follow",
           signal: AbortSignal.timeout(15000),
         });
 
@@ -93,7 +95,7 @@ export const createBrowseWebTool = () =>
         }
 
         const contentType = response.headers.get("content-type") || "";
-        const rawText = await response.text();
+        const rawText = new TextDecoder().decode(await readLimited(response, MAX_PAGE_BYTES));
         const isHtml = contentType.includes("text/html");
         const finalUrl = response.url;
 

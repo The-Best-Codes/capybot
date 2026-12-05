@@ -11,6 +11,8 @@ export interface AnalyticsConfig {
   anonymizeUserData: boolean;
 }
 
+export type AnalyticsCategory = keyof AnalyticsConfig["retentionDays"];
+
 export interface CommandAnalytics {
   id: string;
   commandName: string;
@@ -22,7 +24,7 @@ export interface CommandAnalytics {
   success: boolean;
   error?: string;
   executionTime?: number;
-  options?: Record<string, any>;
+  options?: Record<string, unknown>;
 }
 
 export interface EventAnalytics {
@@ -32,7 +34,7 @@ export interface EventAnalytics {
   guildId?: string;
   channelId?: string;
   userId?: string;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
 }
 
 export interface MessageAnalytics {
@@ -46,6 +48,8 @@ export interface MessageAnalytics {
   isMentioned: boolean;
   isReply: boolean;
   processReason: string;
+  /** Whether CapyBot decided to generate a response for this message. */
+  processed: boolean;
   messageLength: number;
   hasAttachments: boolean;
   attachmentCount: number;
@@ -64,6 +68,8 @@ export interface AIAnalytics {
   totalTokens?: number;
   toolCallCount: number;
   toolsUsed: string[];
+  /** Per-call outcome. Missing on records written before this field existed. */
+  toolCalls?: { toolName: string; success: boolean }[];
   stepCount: number;
   generationTime: number;
   success: boolean;
@@ -76,15 +82,7 @@ export interface ToolUsageAnalytics {
   callCount: number;
   successCount: number;
   errorCount: number;
-  avgExecutionTime?: number;
   lastUsed: number;
-}
-
-export interface DailyIndex {
-  date: string;
-  totalEvents: number;
-  eventTypes: Record<string, number>;
-  lastUpdated: number;
 }
 
 export interface IndexMetadata {
@@ -94,5 +92,5 @@ export interface IndexMetadata {
     end: string;
   };
   lastUpdated: number;
-  categories?: Record<string, number>;
+  categories: Record<string, number>;
 }

@@ -1,13 +1,17 @@
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible";
+import { env } from "../utils/config";
 
 export const aiProvider = createOpenAICompatible({
   name: "openai-compatible",
-  apiKey: process.env.AI_API_KEY,
-  baseURL: process.env.AI_BASE_URL || "",
+  apiKey: env.aiApiKey,
+  baseURL: env.aiBaseUrl,
   includeUsage: true,
 });
 
-export const globalModel = aiProvider(process.env.AI_GLOBAL_MODEL || "gemini-3-flash-preview");
-export const attachmentModel = aiProvider(
-  process.env.AI_ATTACHMENT_MODEL || process.env.AI_GLOBAL_MODEL || "gemini-2.5-flash-lite",
-);
+export const globalModel = aiProvider(env.aiGlobalModel);
+export const attachmentModel = aiProvider(env.aiAttachmentModel);
+
+/** Strips a leading `<think>…</think>` block some models emit. */
+export function stripThinking(text: string): string {
+  return text.replace(/^<think>[\s\S]*?<\/think>\s*/, "");
+}

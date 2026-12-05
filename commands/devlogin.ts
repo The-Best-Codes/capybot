@@ -1,64 +1,58 @@
 import {
-  ChatInputCommandInteraction,
   LabelBuilder,
   MessageFlags,
   ModalBuilder,
-  ModalSubmitInteraction,
   SlashCommandBuilder,
   TextInputBuilder,
   TextInputStyle,
+  type ChatInputCommandInteraction,
+  type ModalSubmitInteraction,
 } from "discord.js";
-import { checkDevAuth, clearSession, saveSession, validateDevKey } from "../utils/auth/devAuth";
+import {
+  checkDevAuth,
+  clearSession,
+  saveSession,
+  validateDevKey,
+  type KeyValidationResult,
+} from "../utils/auth/devAuth";
+import { defineCommand } from "../utils/commands";
 
-export const DEV_LOGIN_MODAL_ID = "dev_login_modal";
-export const DEV_KEY_INPUT_ID = "dev_key_input";
+const DEV_LOGIN_MODAL_ID = "dev_login_modal";
+const DEV_KEY_INPUT_ID = "dev_key_input";
 
-export function createLoginModal(): ModalBuilder {
-  const modal = new ModalBuilder()
-    .setCustomId(DEV_LOGIN_MODAL_ID)
-    .setTitle("CapyBot Developer Login");
+const LOGIN_ERRORS: Record<NonNullable<KeyValidationResult["error"]>, string> = {
+  invalid_signature: "Invalid developer key. Please check and try again.",
+  expired: "This developer key has expired. Please request a new one.",
+  wrong_user: "This key was issued for a different user. Please use your own key.",
+  revoked: "This developer key has been revoked. Please request a new one.",
+};
 
+function plural(n: number, word: string) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function createLoginModal(): ModalBuilder {
   const keyInput = new TextInputBuilder()
     .setCustomId(DEV_KEY_INPUT_ID)
     .setPlaceholder("Enter your CapyBot developer key")
     .setStyle(TextInputStyle.Short)
     .setRequired(true);
 
-  const label = new LabelBuilder().setLabel("Developer Key").setTextInputComponent(keyInput);
-
-  modal.addLabelComponents(label);
-
-  return modal;
+  return new ModalBuilder()
+    .setCustomId(DEV_LOGIN_MODAL_ID)
+    .setTitle("CapyBot Developer Login")
+    .addLabelComponents(
+      new LabelBuilder().setLabel("Developer Key").setTextInputComponent(keyInput),
+    );
 }
 
-export async function handleLoginModal(interaction: ModalSubmitInteraction): Promise<void> {
-  const key = interaction.fields.getTextInputValue(DEV_KEY_INPUT_ID);
-  const username = interaction.user.username;
-
-  const result = validateDevKey(key, username);
+async function handleLoginModal(interaction: ModalSubmitInteraction): Promise<void> {
+  const key = interaction.fields.getTextInputValue(DEV_KEY_INPUT_ID).trim();
+  const result = validateDevKey(key, interaction.user.username);
 
   if (!result.valid) {
-    let errorMessage: string;
-
-    switch (result.error) {
-      case "invalid_signature":
-        errorMessage = "Invalid developer key. Please check and try again.";
-        break;
-      case "expired":
-        errorMessage = "This developer key has expired. Please request a new one.";
-        break;
-      case "wrong_user":
-        errorMessage = `This key was issued for a different user. Please use your own key.`;
-        break;
-      case "revoked":
-        errorMessage = "This developer key has been revoked. Please request a new one.";
-        break;
-      default:
-        errorMessage = "Authentication failed.";
-    }
-
     await interaction.reply({
-      content: errorMessage,
+      content: (result.error && LOGIN_ERRORS[result.error]) || "Authentication failed.",
       flags: MessageFlags.Ephemeral,
     });
     return;
@@ -66,21 +60,21 @@ export async function handleLoginModal(interaction: ModalSubmitInteraction): Pro
 
   saveSession(interaction.user.id, key);
 
-  const expiryMessage =
-    result.daysRemaining !== null
-      ? `Your session will expire in **${result.daysRemaining} day${result.daysRemaining === 1 ? "" : "s"}**.`
+  const expiry =
+    result.daysRemaining != null
+      ? `Your session will expire in **${plural(result.daysRemaining, "day")}**.`
       : "Your session won't expire unless manually revoked.";
 
   await interaction.reply({
-    content: `Successfully logged in as a CapyBot developer!\n${expiryMessage}`,
+    content: `Successfully logged in as a CapyBot developer!\n${expiry}`,
     flags: MessageFlags.Ephemeral,
   });
 }
 
 async function showStatus(interaction: ChatInputCommandInteraction): Promise<void> {
-  const authResult = checkDevAuth(interaction.user.id, interaction.user.username);
+  const auth = checkDevAuth(interaction.user.id, interaction.user.username);
 
-  if (!authResult.loggedIn) {
+  if (!auth.loggedIn) {
     await interaction.reply({
       content: "You are not logged in as a developer.",
       flags: MessageFlags.Ephemeral,
@@ -88,18 +82,18 @@ async function showStatus(interaction: ChatInputCommandInteraction): Promise<voi
     return;
   }
 
-  const expiryMessage =
-    authResult.daysRemaining !== null
-      ? `Your session expires in **${authResult.daysRemaining} day${authResult.daysRemaining === 1 ? "" : "s"}**.`
+  const expiry =
+    auth.daysRemaining != null
+      ? `Your session expires in **${plural(auth.daysRemaining, "day")}**.`
       : "Your session **never expires** unless manually revoked.";
 
   await interaction.reply({
-    content: `Logged in as **${authResult.username}**.\n${expiryMessage}`,
+    content: `Logged in as **${auth.username}**.\n${expiry}`,
     flags: MessageFlags.Ephemeral,
   });
 }
 
-export default {
+export default defineCommand({
   data: new SlashCommandBuilder()
     .setName("dev_login")
     .setDescription("Login as a CapyBot developer")
@@ -115,20 +109,14 @@ export default {
         ),
     ),
 
-  async execute(data: { interaction: ChatInputCommandInteraction }) {
-    const interaction = data.interaction;
-    const action = interaction.options.getString("action") || "login";
+  modals: { [DEV_LOGIN_MODAL_ID]: handleLoginModal },
 
-    if (action === "status") {
-      await showStatus(interaction);
-      return;
-    }
+  async execute(interaction) {
+    const action = interaction.options.getString("action") || "login";
 
     if (action === "logout") {
       const wasLoggedIn = checkDevAuth(interaction.user.id, interaction.user.username).loggedIn;
-
       clearSession(interaction.user.id);
-
       await interaction.reply({
         content: wasLoggedIn ? "Successfully logged out." : "You were not logged in.",
         flags: MessageFlags.Ephemeral,
@@ -136,14 +124,14 @@ export default {
       return;
     }
 
-    const authResult = checkDevAuth(interaction.user.id, interaction.user.username);
-
-    if (authResult.loggedIn) {
+    if (
+      action === "status" ||
+      checkDevAuth(interaction.user.id, interaction.user.username).loggedIn
+    ) {
       await showStatus(interaction);
       return;
     }
 
-    const modal = createLoginModal();
-    await interaction.showModal(modal);
+    await interaction.showModal(createLoginModal());
   },
-};
+});

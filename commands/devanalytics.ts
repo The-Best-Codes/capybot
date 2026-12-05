@@ -1,13 +1,35 @@
+import { EmbedBuilder, MessageFlags, SlashCommandBuilder } from "discord.js";
 import {
-  ChatInputCommandInteraction,
-  EmbedBuilder,
-  MessageFlags,
-  SlashCommandBuilder,
-} from "discord.js";
-import { AnalyticsQueries } from "../utils/analytics/queries";
-import { requireDevAuth } from "../utils/auth/devCommandGuard";
+  daysAgo,
+  getAIStats,
+  getCommandStats,
+  getEventStats,
+  getMessageStats,
+  getTopUsers,
+  today,
+} from "../utils/analytics/index";
+import { requireDev } from "../utils/auth/guard";
+import { defineCommand } from "../utils/commands";
 
-export default {
+const PERIOD_DAYS: Record<string, number> = { today: 0, "7days": 7, "30days": 30, "90days": 90 };
+const EMBED_FIELD_LIMIT = 1024;
+
+const pct = (rate: number, digits = 1) => `${(rate * 100).toFixed(digits)}%`;
+const secs = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+
+/** Embed field values must be 1–1024 characters. */
+function fieldValue(lines: string[], empty = "No data"): string {
+  const value = lines.join("\n") || empty;
+  return value.length > EMBED_FIELD_LIMIT ? `${value.slice(0, EMBED_FIELD_LIMIT - 1)}…` : value;
+}
+
+function topEntries(record: Record<string, number>, limit: number) {
+  return Object.entries(record)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit);
+}
+
+export default defineCommand({
   data: new SlashCommandBuilder()
     .setName("dev_analytics")
     .setDescription("View bot analytics and statistics")
@@ -38,36 +60,14 @@ export default {
         .setRequired(false),
     ),
 
-  async execute(data: { interaction: ChatInputCommandInteraction }) {
-    const interaction = data.interaction;
-
-    const isAuthed = await requireDevAuth(interaction);
-    if (!isAuthed) return;
-
+  async execute(interaction) {
+    if (!(await requireDev(interaction))) return;
     await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const period = interaction.options.getString("period") || "7days";
     const category = interaction.options.getString("category") || "overview";
-
-    let startDate: string;
-    const endDate = AnalyticsQueries.getToday();
-
-    switch (period) {
-      case "today":
-        startDate = endDate;
-        break;
-      case "7days":
-        startDate = AnalyticsQueries.getDaysAgo(7);
-        break;
-      case "30days":
-        startDate = AnalyticsQueries.getDaysAgo(30);
-        break;
-      case "90days":
-        startDate = AnalyticsQueries.getDaysAgo(90);
-        break;
-      default:
-        startDate = AnalyticsQueries.getDaysAgo(7);
-    }
+    const endDate = today();
+    const startDate = daysAgo(PERIOD_DAYS[period] ?? 7);
 
     try {
       const embed = new EmbedBuilder()
@@ -76,150 +76,121 @@ export default {
         .setTimestamp();
 
       if (category === "overview") {
-        const [commandStats, messageStats, aiStats, eventStats] = await Promise.all([
-          AnalyticsQueries.getCommandStats(startDate, endDate),
-          AnalyticsQueries.getMessageStats(startDate, endDate),
-          AnalyticsQueries.getAIStats(startDate, endDate),
-          AnalyticsQueries.getEventStats(startDate, endDate),
-        ]);
+        const commands = getCommandStats(startDate, endDate);
+        const messages = getMessageStats(startDate, endDate);
+        const ai = getAIStats(startDate, endDate);
+        const events = getEventStats(startDate, endDate);
 
         embed.setDescription(
           `Analytics overview for **${period === "today" ? "today" : `the last ${period.replace("days", " days")}`}**`,
         );
-
         embed.addFields(
           {
             name: "Commands",
-            value: `Total: ${commandStats.totalCommands}\nSuccess Rate: ${(commandStats.successRate * 100).toFixed(1)}%\nAvg Time: ${commandStats.avgExecutionTime.toFixed(0)}ms`,
+            value: `Total: ${commands.totalCommands}\nSuccess Rate: ${pct(commands.successRate)}\nAvg Time: ${commands.avgExecutionTime.toFixed(0)}ms`,
             inline: true,
           },
           {
             name: "Messages",
-            value: `Total: ${messageStats.totalMessages}\nProcessed: ${messageStats.processed}\nAvg Response: ${(messageStats.avgResponseTime / 1000).toFixed(1)}s`,
+            value: `Total: ${messages.totalMessages}\nProcessed: ${messages.processed}\nAvg Response: ${secs(messages.avgResponseTime)}`,
             inline: true,
           },
           {
             name: "AI",
-            value: `Generations: ${aiStats.totalGenerations}\nSuccess Rate: ${(aiStats.successRate * 100).toFixed(1)}%\nAvg Time: ${(aiStats.avgGenerationTime / 1000).toFixed(1)}s`,
+            value: `Generations: ${ai.totalGenerations}\nSuccess Rate: ${pct(ai.successRate)}\nAvg Time: ${secs(ai.avgGenerationTime)}`,
             inline: true,
           },
-          {
-            name: "Events",
-            value: `Total Events: ${eventStats.totalEvents}`,
-            inline: true,
-          },
-          {
-            name: "Tokens Used",
-            value: aiStats.totalTokens.toLocaleString(),
-            inline: true,
-          },
+          { name: "Events", value: `Total Events: ${events.totalEvents}`, inline: true },
+          { name: "Tokens Used", value: ai.totalTokens.toLocaleString(), inline: true },
         );
       } else if (category === "commands") {
-        const stats = await AnalyticsQueries.getCommandStats(startDate, endDate);
-
-        embed.setDescription(`Command statistics`);
+        const stats = getCommandStats(startDate, endDate);
+        embed.setDescription("Command statistics");
         embed.addFields({
           name: "Summary",
-          value: `Total Commands: ${stats.totalCommands}\nSuccess Rate: ${(stats.successRate * 100).toFixed(1)}%\nAvg Execution Time: ${stats.avgExecutionTime.toFixed(0)}ms`,
+          value: `Total Commands: ${stats.totalCommands}\nSuccess Rate: ${pct(stats.successRate)}\nAvg Execution Time: ${stats.avgExecutionTime.toFixed(0)}ms`,
         });
 
-        const topCommands = Object.entries(stats.byCommand)
+        const top = Object.entries(stats.byCommand)
           .sort((a, b) => b[1].count - a[1].count)
           .slice(0, 10);
-
-        if (topCommands.length > 0) {
+        if (top.length > 0) {
           embed.addFields({
             name: "Top Commands",
-            value: topCommands
-              .map(
-                ([cmd, data]) =>
-                  `\`${cmd}\`: ${data.count} (${(data.successRate * 100).toFixed(0)}% success)`,
-              )
-              .join("\n"),
+            value: fieldValue(
+              top.map(([cmd, d]) => `\`${cmd}\`: ${d.count} (${pct(d.successRate, 0)} success)`),
+            ),
           });
         }
       } else if (category === "messages") {
-        const stats = await AnalyticsQueries.getMessageStats(startDate, endDate);
-
-        embed.setDescription(`Message processing statistics`);
+        const stats = getMessageStats(startDate, endDate);
+        const responseRate =
+          stats.totalMessages > 0 ? stats.responseGenerated / stats.totalMessages : 0;
+        embed.setDescription("Message processing statistics");
         embed.addFields(
           {
             name: "Summary",
-            value: `Total Messages: ${stats.totalMessages}\nProcessed: ${stats.processed}\nResponse Rate: ${((stats.responseGenerated / stats.totalMessages) * 100).toFixed(1)}%\nAvg Response Time: ${(stats.avgResponseTime / 1000).toFixed(1)}s`,
+            value: `Total Messages: ${stats.totalMessages}\nProcessed: ${stats.processed}\nResponse Rate: ${pct(responseRate)}\nAvg Response Time: ${secs(stats.avgResponseTime)}`,
           },
           {
             name: "By Reason",
-            value: Object.entries(stats.byReason)
-              .sort((a, b) => b[1] - a[1])
-              .slice(0, 10)
-              .map(([reason, count]) => `\`${reason}\`: ${count}`)
-              .join("\n"),
+            value: fieldValue(
+              topEntries(stats.byReason, 10).map(([reason, count]) => `\`${reason}\`: ${count}`),
+            ),
           },
         );
       } else if (category === "ai") {
-        const stats = await AnalyticsQueries.getAIStats(startDate, endDate);
-
-        embed.setDescription(`AI usage statistics`);
+        const stats = getAIStats(startDate, endDate);
+        embed.setDescription("AI usage statistics");
         embed.addFields(
           {
             name: "Summary",
-            value: `Total Generations: ${stats.totalGenerations}\nSuccess Rate: ${(stats.successRate * 100).toFixed(1)}%\nAvg Generation Time: ${(stats.avgGenerationTime / 1000).toFixed(1)}s\nTotal Tokens: ${stats.totalTokens.toLocaleString()}`,
+            value: `Total Generations: ${stats.totalGenerations}\nSuccess Rate: ${pct(stats.successRate)}\nAvg Generation Time: ${secs(stats.avgGenerationTime)}\nTotal Tokens: ${stats.totalTokens.toLocaleString()}`,
           },
           {
             name: "Models Used",
-            value:
-              Object.entries(stats.byModel)
-                .map(([model, count]) => `\`${model}\`: ${count}`)
-                .join("\n") || "No data",
+            value: fieldValue(
+              Object.entries(stats.byModel).map(([model, count]) => `\`${model}\`: ${count}`),
+            ),
           },
         );
 
-        if (stats.toolUsage.length > 0) {
-          const topTools = stats.toolUsage.sort((a, b) => b.callCount - a.callCount).slice(0, 10);
-
+        const topTools = stats.toolUsage.sort((a, b) => b.callCount - a.callCount).slice(0, 10);
+        if (topTools.length > 0) {
           embed.addFields({
             name: "Tool Usage",
-            value: topTools
-              .map(
-                (tool) =>
-                  `\`${tool.toolName}\`: ${tool.callCount} calls (${tool.successCount} success, ${tool.errorCount} errors)`,
-              )
-              .join("\n"),
+            value: fieldValue(
+              topTools.map(
+                (t) =>
+                  `\`${t.toolName}\`: ${t.callCount} calls (${t.successCount} success, ${t.errorCount} errors)`,
+              ),
+            ),
           });
         }
       } else if (category === "events") {
-        const stats = await AnalyticsQueries.getEventStats(startDate, endDate);
+        const stats = getEventStats(startDate, endDate);
+        embed.setDescription("Event statistics");
+        embed.addFields({ name: "Total Events", value: stats.totalEvents.toString() });
 
-        embed.setDescription(`Event statistics`);
-        embed.addFields({
-          name: "Total Events",
-          value: stats.totalEvents.toString(),
-        });
-
-        const topEvents = Object.entries(stats.byEvent)
-          .sort((a, b) => b[1] - a[1])
-          .slice(0, 15);
-
-        if (topEvents.length > 0) {
+        const top = topEntries(stats.byEvent, 15);
+        if (top.length > 0) {
           embed.addFields({
             name: "By Event Type",
-            value: topEvents.map(([event, count]) => `\`${event}\`: ${count}`).join("\n"),
+            value: fieldValue(top.map(([event, count]) => `\`${event}\`: ${count}`)),
           });
         }
       } else if (category === "users") {
-        const topUsers = await AnalyticsQueries.getTopUsers(startDate, endDate, 10);
-
-        embed.setDescription(`Top active users`);
-
+        const topUsers = getTopUsers(startDate, endDate, 10);
         if (topUsers.length > 0) {
+          embed.setDescription("Top active users");
           embed.addFields({
             name: "Most Active",
-            value: topUsers
-              .map(
-                (user, idx) =>
-                  `${idx + 1}. <@${user.userId}>: ${user.messageCount} msgs, ${user.commandCount} cmds`,
-              )
-              .join("\n"),
+            value: fieldValue(
+              topUsers.map(
+                (u, i) =>
+                  `${i + 1}. <@${u.userId}>: ${u.messageCount} msgs, ${u.commandCount} cmds`,
+              ),
+            ),
           });
         } else {
           embed.setDescription("No user activity data available");
@@ -233,4 +204,4 @@ export default {
       );
     }
   },
-};
+});

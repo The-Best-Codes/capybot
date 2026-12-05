@@ -1,24 +1,16 @@
-import { createHmac, randomBytes } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
-import { join } from "path";
+import { createHmac, randomBytes, timingSafeEqual } from "crypto";
+import { env } from "../config";
+import { db } from "../db";
 import type { DevPermission } from "./permissions";
 
-const DATA_DIR = join(process.cwd(), "data");
-const SESSIONS_FILE = join(DATA_DIR, "dev_sessions.json");
-const REVOKED_KEYS_FILE = join(DATA_DIR, "dev_revoked_keys.json");
+/**
+ * Developer keys are `base64url(payload).base64url(hmac)`, where payload is
+ * `{ u: username, e: expiresAtMs | 0, n: nonce, p: permissions }`.
+ * Logging in stores the key against the Discord user ID; every check
+ * re-validates the stored key (signature, revocation, expiry, username).
+ */
 
-interface DevSession {
-  key: string;
-  loginTime: number;
-}
-
-interface SessionStore {
-  [discordUserId: string]: DevSession;
-}
-
-interface RevokedKeysStore {
-  keys: string[];
-}
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export interface KeyValidationResult {
   valid: boolean;
@@ -40,101 +32,91 @@ export interface KeyInfo {
   permissions?: DevPermission[];
 }
 
-function ensureDataDir(): void {
-  if (!existsSync(DATA_DIR)) {
-    mkdirSync(DATA_DIR, { recursive: true });
-  }
+interface ParsedKey {
+  username: string;
+  expiresAt: number | null;
+  permissions: DevPermission[];
 }
 
-function ensureSessionsFile(): void {
-  ensureDataDir();
-  try {
-    writeFileSync(SESSIONS_FILE, "{}", { encoding: "utf-8", flag: "wx" });
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-  }
+type ParseResult = { ok: true; key: ParsedKey } | { ok: false; error: string };
+
+function normalizeUsername(username: string): string {
+  return username.toLowerCase().replace(/^@/, "");
 }
 
-function ensureRevokedKeysFile(): void {
-  ensureDataDir();
-  try {
-    writeFileSync(REVOKED_KEYS_FILE, '{"keys":[]}', {
-      encoding: "utf-8",
-      flag: "wx",
-    });
-  } catch (err: unknown) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-  }
+function sign(payload: string, secret: string): string {
+  return createHmac("sha256", secret).update(payload).digest("base64url");
 }
 
-export function loadSessions(): SessionStore {
-  ensureSessionsFile();
+function signaturesMatch(provided: string, expected: string): boolean {
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+/** Checks format and signature only. */
+function parseKey(key: string): ParseResult {
+  const secret = env.devAuthSecret;
+  if (!secret) return { ok: false, error: "DEV_AUTH_SECRET is not set" };
+
+  const parts = key.split(".");
+  if (parts.length !== 2) return { ok: false, error: "Invalid key format" };
+  const [encoded = "", providedSignature = ""] = parts;
+
+  let payload: string;
+  let parsed: { u?: unknown; e?: unknown; p?: unknown };
   try {
-    return JSON.parse(readFileSync(SESSIONS_FILE, "utf-8"));
+    payload = Buffer.from(encoded, "base64url").toString("utf-8");
+    parsed = JSON.parse(payload);
   } catch {
-    return {};
+    return { ok: false, error: "Invalid key encoding" };
   }
-}
 
-function saveSessions(sessions: SessionStore): void {
-  ensureSessionsFile();
-  writeFileSync(SESSIONS_FILE, JSON.stringify(sessions, null, 2), "utf-8");
-}
-
-function loadRevokedKeys(): RevokedKeysStore {
-  ensureRevokedKeysFile();
-  try {
-    return JSON.parse(readFileSync(REVOKED_KEYS_FILE, "utf-8"));
-  } catch {
-    return { keys: [] };
+  if (!signaturesMatch(providedSignature, sign(payload, secret))) {
+    return { ok: false, error: "Invalid signature" };
   }
-}
 
-function saveRevokedKeys(store: RevokedKeysStore): void {
-  ensureRevokedKeysFile();
-  writeFileSync(REVOKED_KEYS_FILE, JSON.stringify(store, null, 2), "utf-8");
+  if (typeof parsed.u !== "string" || typeof parsed.e !== "number") {
+    return { ok: false, error: "Invalid key encoding" };
+  }
+
+  return {
+    ok: true,
+    key: {
+      username: parsed.u,
+      expiresAt: parsed.e === 0 ? null : parsed.e,
+      permissions: Array.isArray(parsed.p) ? (parsed.p as DevPermission[]) : [],
+    },
+  };
 }
 
 export function isKeyRevoked(key: string): boolean {
-  const store = loadRevokedKeys();
-  return store.keys.includes(key);
+  return db().query("SELECT 1 FROM revoked_keys WHERE key = ?").get(key) !== null;
 }
 
 export function revokeKey(key: string): boolean {
-  const store = loadRevokedKeys();
-  if (store.keys.includes(key)) {
-    return false;
-  }
-  store.keys.push(key);
-  saveRevokedKeys(store);
-
-  const sessions = loadSessions();
-  for (const userId of Object.keys(sessions)) {
-    if (sessions[userId].key === key) {
-      delete sessions[userId];
-    }
-  }
-  saveSessions(sessions);
-
-  return true;
+  const database = db();
+  const revoke = database.transaction(() => {
+    const result = database
+      .query("INSERT OR IGNORE INTO revoked_keys (key, revoked_at) VALUES (?, ?)")
+      .run(key, Date.now());
+    database.query("DELETE FROM dev_sessions WHERE key = ?").run(key);
+    database.query("DELETE FROM dash_sessions WHERE key = ?").run(key);
+    return result.changes > 0;
+  });
+  return revoke();
 }
 
 export function revokeUserSessions(username: string): number {
-  const sessions = loadSessions();
-  const normalizedUsername = username.toLowerCase().replace(/^@/, "");
+  const target = normalizeUsername(username);
   let count = 0;
-
-  for (const userId of Object.keys(sessions)) {
-    const keyInfo = getKeyInfo(sessions[userId].key);
-    if (
-      keyInfo.username &&
-      keyInfo.username.toLowerCase().replace(/^@/, "") === normalizedUsername
-    ) {
-      revokeKey(sessions[userId].key);
+  for (const session of listSessions()) {
+    const parsed = parseKey(session.key);
+    if (parsed.ok && normalizeUsername(parsed.key.username) === target) {
+      revokeKey(session.key);
       count++;
     }
   }
-
   return count;
 }
 
@@ -143,175 +125,109 @@ export function generateDevKey(
   expirationDays?: number,
   permissions?: DevPermission[],
 ): string {
-  const secret = process.env.DEV_AUTH_SECRET;
-  if (!secret) {
-    throw new Error("DEV_AUTH_SECRET is not set");
-  }
-
-  const expiration =
-    expirationDays !== undefined ? Date.now() + expirationDays * 24 * 60 * 60 * 1000 : 0;
-
-  const nonce = randomBytes(8).toString("base64url");
+  const secret = env.devAuthSecret;
+  if (!secret) throw new Error("DEV_AUTH_SECRET is not set");
 
   const payload = JSON.stringify({
     u: username,
-    e: expiration,
-    n: nonce,
+    e: expirationDays !== undefined ? Date.now() + expirationDays * DAY_MS : 0,
+    n: randomBytes(8).toString("base64url"),
     p: permissions || [],
   });
-  const signature = createHmac("sha256", secret).update(payload).digest("base64url");
 
-  const encoded = Buffer.from(payload).toString("base64url");
-  return `${encoded}.${signature}`;
+  return `${Buffer.from(payload).toString("base64url")}.${sign(payload, secret)}`;
 }
 
+/** Key status without a username check (CLI, dashboard). */
 export function getKeyInfo(key: string): KeyInfo {
-  const secret = process.env.DEV_AUTH_SECRET;
-  if (!secret) {
-    return { valid: false, error: "DEV_AUTH_SECRET is not set" };
-  }
+  const parsed = parseKey(key);
+  if (!parsed.ok) return { valid: false, error: parsed.error };
 
-  const parts = key.split(".");
-  if (parts.length !== 2) {
-    return { valid: false, error: "Invalid key format" };
-  }
-
-  const [encoded, providedSignature] = parts;
-
-  let payload: string;
-  let parsed: { u: string; e: number; p?: DevPermission[] };
-  try {
-    payload = Buffer.from(encoded, "base64url").toString("utf-8");
-    parsed = JSON.parse(payload);
-  } catch {
-    return { valid: false, error: "Invalid key encoding" };
-  }
-
-  const expectedSignature = createHmac("sha256", secret).update(payload).digest("base64url");
-
-  if (providedSignature !== expectedSignature) {
-    return { valid: false, error: "Invalid signature" };
-  }
+  const { username, expiresAt, permissions } = parsed.key;
 
   if (isKeyRevoked(key)) {
     return {
       valid: false,
       revoked: true,
-      username: parsed.u,
-      expiresAt: parsed.e === 0 ? null : parsed.e,
-      permissions: parsed.p || [],
+      username,
+      expiresAt,
+      permissions,
       error: "Key has been revoked",
     };
   }
 
-  const neverExpires = parsed.e === 0;
-  const expired = !neverExpires && Date.now() > parsed.e;
-
+  const expired = expiresAt !== null && Date.now() > expiresAt;
   return {
     valid: !expired,
-    username: parsed.u,
-    expiresAt: neverExpires ? null : parsed.e,
-    neverExpires,
+    username,
+    expiresAt,
+    neverExpires: expiresAt === null,
     expired,
     revoked: false,
-    permissions: parsed.p || [],
+    permissions,
   };
 }
 
+/** Full validation for a Discord user logging in with a key. */
 export function validateDevKey(key: string, discordUsername: string): KeyValidationResult {
-  const secret = process.env.DEV_AUTH_SECRET;
-  if (!secret) {
-    return { valid: false, error: "invalid_signature" };
+  const parsed = parseKey(key);
+  if (!parsed.ok) return { valid: false, error: "invalid_signature" };
+
+  const { username, expiresAt, permissions } = parsed.key;
+
+  if (isKeyRevoked(key)) return { valid: false, error: "revoked", username, permissions };
+
+  if (normalizeUsername(username) !== normalizeUsername(discordUsername)) {
+    return { valid: false, error: "wrong_user", username, permissions };
   }
 
-  const parts = key.split(".");
-  if (parts.length !== 2) {
-    return { valid: false, error: "invalid_signature" };
-  }
-
-  const [encoded, providedSignature] = parts;
-
-  let payload: string;
-  let parsed: { u: string; e: number; p?: DevPermission[] };
-  try {
-    payload = Buffer.from(encoded, "base64url").toString("utf-8");
-    parsed = JSON.parse(payload);
-  } catch {
-    return { valid: false, error: "invalid_signature" };
-  }
-
-  const expectedSignature = createHmac("sha256", secret).update(payload).digest("base64url");
-
-  if (providedSignature !== expectedSignature) {
-    return { valid: false, error: "invalid_signature" };
-  }
-
-  if (isKeyRevoked(key)) {
-    return {
-      valid: false,
-      error: "revoked",
-      username: parsed.u,
-      permissions: parsed.p || [],
-    };
-  }
-
-  const username = parsed.u;
-  const expiration = parsed.e;
-
-  const normalizedKeyUsername = username.toLowerCase().replace(/^@/, "");
-  const normalizedDiscordUsername = discordUsername.toLowerCase().replace(/^@/, "");
-
-  if (normalizedKeyUsername !== normalizedDiscordUsername) {
-    return {
-      valid: false,
-      error: "wrong_user",
-      username,
-      permissions: parsed.p || [],
-    };
-  }
-
-  if (expiration !== 0) {
-    if (Date.now() > expiration) {
-      return { valid: false, error: "expired", permissions: parsed.p || [] };
-    }
-
-    const daysRemaining = Math.ceil((expiration - Date.now()) / (24 * 60 * 60 * 1000));
-    return {
-      valid: true,
-      username,
-      expiresAt: expiration,
-      daysRemaining,
-      permissions: parsed.p || [],
-    };
+  if (expiresAt !== null && Date.now() > expiresAt) {
+    return { valid: false, error: "expired", permissions };
   }
 
   return {
     valid: true,
     username,
-    expiresAt: null,
-    daysRemaining: null,
-    permissions: parsed.p || [],
+    expiresAt,
+    daysRemaining: expiresAt === null ? null : Math.ceil((expiresAt - Date.now()) / DAY_MS),
+    permissions,
   };
+}
+
+// ── sessions ────────────────────────────────────────────
+
+export interface DevSession {
+  userId: string;
+  key: string;
+  loginTime: number;
+}
+
+export function listSessions(): DevSession[] {
+  return db()
+    .query<{ user_id: string; key: string; login_time: number }, []>(
+      "SELECT user_id, key, login_time FROM dev_sessions",
+    )
+    .all()
+    .map((row) => ({ userId: row.user_id, key: row.key, loginTime: row.login_time }));
 }
 
 export function saveSession(discordUserId: string, key: string): void {
-  const sessions = loadSessions();
-  sessions[discordUserId] = {
-    key,
-    loginTime: Date.now(),
-  };
-  saveSessions(sessions);
+  db()
+    .query("INSERT OR REPLACE INTO dev_sessions (user_id, key, login_time) VALUES (?, ?, ?)")
+    .run(discordUserId, key, Date.now());
 }
 
 export function getSession(discordUserId: string): DevSession | null {
-  const sessions = loadSessions();
-  return sessions[discordUserId] || null;
+  const row = db()
+    .query<{ key: string; login_time: number }, [string]>(
+      "SELECT key, login_time FROM dev_sessions WHERE user_id = ?",
+    )
+    .get(discordUserId);
+  return row ? { userId: discordUserId, key: row.key, loginTime: row.login_time } : null;
 }
 
 export function clearSession(discordUserId: string): void {
-  const sessions = loadSessions();
-  delete sessions[discordUserId];
-  saveSessions(sessions);
+  db().query("DELETE FROM dev_sessions WHERE user_id = ?").run(discordUserId);
 }
 
 export function checkDevAuth(
@@ -319,16 +235,10 @@ export function checkDevAuth(
   discordUsername: string,
 ): KeyValidationResult & { loggedIn: boolean } {
   const session = getSession(discordUserId);
-
-  if (!session) {
-    return { valid: false, loggedIn: false };
-  }
+  if (!session) return { valid: false, loggedIn: false };
 
   const result = validateDevKey(session.key, discordUsername);
-
-  if (!result.valid) {
-    clearSession(discordUserId);
-  }
+  if (!result.valid) clearSession(discordUserId);
 
   return { ...result, loggedIn: result.valid };
 }
