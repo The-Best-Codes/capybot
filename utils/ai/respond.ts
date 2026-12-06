@@ -4,7 +4,7 @@ import { globalModel, stripThinking } from "../../clients/ai";
 import { analytics } from "../analytics";
 import { logger } from "../logger";
 import { toolCallStore, type ToolCall } from "../toolCalls";
-import { buildContext } from "./context";
+import { buildContext, resolveToolInput, type ContextRefs } from "./context";
 import {
   IGNORE_PHRASE,
   MAX_TOOL_STEPS,
@@ -39,7 +39,11 @@ export function splitMessage(text: string, limit = DISCORD_MESSAGE_LIMIT): strin
   return chunks;
 }
 
-function collectToolCalls(result: GenerateTextResult<any, any, any>): ToolCall[] {
+/** Tool calls from `result`, with short refs in their inputs stored as the real IDs. */
+function collectToolCalls(
+  result: GenerateTextResult<any, any, any>,
+  refs: ContextRefs,
+): ToolCall[] {
   const now = Date.now();
   return result.steps.flatMap((step, stepNumber) => {
     const outcomes = new Map<string, { output?: unknown; error?: unknown; isError: boolean }>();
@@ -56,7 +60,7 @@ function collectToolCalls(result: GenerateTextResult<any, any, any>): ToolCall[]
       return {
         toolCallId: call.toolCallId,
         toolName: call.toolName,
-        input: call.input as Record<string, unknown>,
+        input: resolveToolInput(call.input as Record<string, unknown>, refs),
         stepNumber,
         timestamp: now,
         isError: outcome?.isError ?? false,
@@ -81,12 +85,13 @@ async function resolveReplyTarget(
   message: Message,
   text: string,
   reason: string,
+  refs: ContextRefs,
 ): Promise<{ text: string; target: Message | null }> {
   const fallback = reason === "random_overhear" ? null : message;
   const match = text.match(REPLY_PHRASE_REGEX);
   if (!match?.[1]) return { text, target: fallback };
 
-  const replyId = match[1].trim();
+  const replyId = refs.resolve(match[1].trim());
   const stripped = text.replace(REPLY_PHRASE_REGEX, "").trim();
 
   if (replyId === REPLY_NONE) {
@@ -148,7 +153,7 @@ export async function respond(
   }
 
   try {
-    const context = await buildContext(message);
+    const { text: context, refs } = await buildContext(message);
     logger.debug(`Processing msg ${message.id}. Reason: ${reason}`);
 
     const member = await getMember(message);
@@ -161,7 +166,7 @@ export async function respond(
         model: globalModel,
         prompt: context,
         system: systemInstructions,
-        tools: createTools(message.channel, scope),
+        tools: createTools(message.channel, scope, refs),
         stopWhen: stepCountIs(MAX_TOOL_STEPS),
       });
     } catch (error) {
@@ -180,7 +185,7 @@ export async function respond(
     }
     const generationTime = Date.now() - aiStart;
 
-    const toolCalls = collectToolCalls(result);
+    const toolCalls = collectToolCalls(result, refs);
     if (toolCalls.length > 0) {
       try {
         toolCallStore.save(message.id, toolCalls);
@@ -215,7 +220,7 @@ export async function respond(
       return { responded: false, ignored: true };
     }
 
-    const reply = await resolveReplyTarget(message, text, reason);
+    const reply = await resolveReplyTarget(message, text, reason, refs);
     text = reply.text;
 
     if (text) {

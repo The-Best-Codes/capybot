@@ -7,7 +7,7 @@ import { readLimited, safeFetch } from "./safeFetch";
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 const DEFAULT_PROMPT =
-  "Give a very verbose description of this attachment. Describe all visible elements, content, and any other notable details.";
+  "Describe this attachment thoroughly but concisely: its content, any visible text, and other notable details.";
 
 const EXTENSION_MEDIA_TYPES: Record<string, string> = {
   png: "image/png",
@@ -45,7 +45,7 @@ export const createGetAttachmentDescriptionTool = () =>
     description:
       "Get a summary/description of an attachment from a URL. Fetches the file and uses AI to analyze it.",
     inputSchema: z.object({
-      url: z.string().describe("The URL of the attachment to describe"),
+      url: z.string().describe("The attachment ref (e.g. a1) or URL to describe"),
       mediaType: z
         .string()
         .optional()

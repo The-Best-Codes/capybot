@@ -6,7 +6,7 @@ export const createAddReactionsTool = (channel: TextBasedChannel) =>
   tool({
     description: "Add emoji reactions to a message in the channel. Accepts 1-5 reactions.",
     inputSchema: z.object({
-      messageId: z.string().describe("The ID of the message to add reactions to"),
+      messageId: z.string().describe("The message ref (e.g. m12) or ID to add reactions to"),
       reactions: z
         .array(z.string().describe("Emoji to react with (unicode or Discord emoji format)"))
         .min(1)

@@ -35,7 +35,9 @@ function serializeDetailedUser(member: GuildMember, guild: Guild): DetailedUser 
     premiumSince: member.premiumSince?.toISOString() ?? null,
     communicationDisabledUntil: member.communicationDisabledUntil?.toISOString() ?? null,
     pending: member.pending ?? false,
-    permissions: member.permissions.toArray(),
+    permissions: member.permissions.has("Administrator")
+      ? ["Administrator (all permissions)"]
+      : member.permissions.toArray(),
     voiceState: voice.channelId
       ? {
           channelId: voice.channelId,

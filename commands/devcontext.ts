@@ -36,11 +36,11 @@ export default defineCommand({
 
     try {
       const message = await channel.messages.fetch(messageId);
-      const context = await buildContext(message);
+      const { text: context } = await buildContext(message);
 
       await interaction.editReply({
         content: "Context retrieved successfully.",
-        files: [{ attachment: Buffer.from(context, "utf-8"), name: `context_${messageId}.json` }],
+        files: [{ attachment: Buffer.from(context, "utf-8"), name: `context_${messageId}.txt` }],
       });
     } catch (error) {
       await interaction.editReply(

@@ -1,140 +1,148 @@
-import {
-  ChannelType,
-  type Attachment,
-  type Channel,
-  type GuildMember,
-  type Message,
-  type Role,
-  type User,
-} from "discord.js";
-import { toolCallStore } from "../../toolCalls";
+import { ChannelType, type Channel, type Message, type User } from "discord.js";
+import { toolCallStore, type ToolCall } from "../../toolCalls";
 
 const HISTORY_LIMIT = 50;
 
-interface SerializedMessage {
-  id: string;
-  author_id: string;
-  content: string;
-  timestamp: string;
-  referenced_message_id: string | null;
-  attachments?: ReturnType<typeof serializeAttachment>[];
-}
+/** Short refs ("m12", "a3") the context uses in place of message IDs and attachment URLs. */
+export class ContextRefs {
+  private map = new Map<string, string>(); // both directions: ref -> value and value -> ref
+  private count = { m: 0, a: 0 };
 
-function serializeAttachment(attachment: Attachment) {
-  return {
-    id: attachment.id,
-    name: attachment.name,
-    url: attachment.url,
-    mime_type: attachment.contentType || null,
-    size: attachment.size,
-    width: attachment.width || null,
-    height: attachment.height || null,
-  };
-}
-
-/** Collects the users, channels and roles a context refers to, so each is described once. */
-class Dictionary {
-  users = new Map<string, User | GuildMember>();
-  channels = new Map<string, Channel>();
-  roles = new Map<string, Role>();
-  referencedMessages = new Map<string, SerializedMessage>();
-
-  addMessage(msg: Message): SerializedMessage {
-    const author = msg.member || msg.author;
-    if (!this.users.has(author.id)) this.users.set(author.id, author);
-    msg.mentions.users.forEach((u) => this.users.has(u.id) || this.users.set(u.id, u));
-    msg.mentions.channels.forEach((c) => this.channels.has(c.id) || this.channels.set(c.id, c));
-    msg.mentions.roles.forEach((r) => this.roles.has(r.id) || this.roles.set(r.id, r));
-
-    const attachments = msg.attachments.map(serializeAttachment);
-    return {
-      id: msg.id,
-      author_id: msg.author.id,
-      content: msg.content,
-      timestamp: new Date(msg.createdTimestamp).toUTCString(),
-      referenced_message_id: msg.reference?.messageId || null,
-      ...(attachments.length > 0 && { attachments }),
-    };
+  add(prefix: "m" | "a", value: string): string {
+    if (!this.map.has(value)) {
+      const ref = `${prefix}${++this.count[prefix]}`;
+      this.map.set(ref, value).set(value, ref);
+    }
+    return this.map.get(value)!;
   }
 
-  toJSON() {
-    const users: Record<string, { username: string; display_name: string; is_bot: boolean }> = {};
-    for (const [id, entity] of this.users) {
-      const user = "user" in entity ? entity.user : entity;
-      users[id] = {
-        username: user.username,
-        display_name: entity.displayName || user.displayName,
-        is_bot: user.bot,
-      };
-    }
-
-    const channels: Record<string, { name: string; type: string }> = {};
-    for (const [id, channel] of this.channels) {
-      channels[id] = {
-        name: "name" in channel && channel.name ? channel.name : "dm-channel",
-        type: ChannelType[channel.type] ?? "Unknown",
-      };
-    }
-
-    const roles: Record<string, { name: string }> = {};
-    for (const [id, role] of this.roles) roles[id] = { name: role.name };
-
-    return {
-      users,
-      channels,
-      roles,
-      referenced_messages: Object.fromEntries(this.referencedMessages),
-    };
-  }
+  /** The value behind a ref, or the input unchanged. */
+  resolve = (ref: string) => (/^[ma]\d+$/.test(ref.trim()) && this.map.get(ref.trim())) || ref;
+  /** The ref for a value in the context, or the value unchanged. */
+  shorten = (value: string) => this.map.get(value) ?? value;
 }
 
-/** Builds the JSON context CapyBot sees for a message: recent history, references, tool calls. */
-export async function buildContext(message: Message): Promise<string> {
-  const dictionary = new Dictionary();
-  const { guild, channel } = message;
+/** Replaces refs in tool arguments that may hold one. */
+export function resolveToolInput<T>(input: T, refs: ContextRefs): T {
+  const resolved = { ...input } as Record<string, unknown>;
+  for (const key of ["messageId", "url"]) {
+    if (typeof resolved[key] === "string") resolved[key] = refs.resolve(resolved[key]);
+  }
+  return resolved as T;
+}
 
-  const currentMessage = { ...dictionary.addMessage(message), channel_id: channel.id };
+const clip = (text: string, max: number) =>
+  text.length > max ? `${text.slice(0, max)}…(+${text.length - max} chars)` : text;
+
+/** A past tool call on one line. Outputs are cut down; CapyBot can rerun a tool for more. */
+function summarizeToolCall(call: ToolCall, refs: ContextRefs): string {
+  const args = Object.entries(call.input ?? {})
+    .map(([k, v]) => `${k}=${JSON.stringify(typeof v === "string" ? refs.shorten(v) : v)}`)
+    .join(" ");
+  const out = call.output as Record<string, any> | undefined;
+  if (call.isError || out?.success === false) {
+    return `${call.toolName}(${args}) ✗ ${clip(String(call.error ?? out?.error), 150)}`;
+  }
+  const summary =
+    call.toolName === "getAttachmentDescription"
+      ? clip(String(out?.summary), 400)
+      : call.toolName === "browseWeb"
+        ? `${clip(String(out?.content), 300)} [page is ${out?.metadata?.totalLength} chars]`
+        : call.toolName === "searchWeb"
+          ? (out?.results ?? []).map((r: { url: string }) => r.url).join(", ")
+          : clip(JSON.stringify(out), 200);
+  return `${call.toolName}(${args}) → ${summary.replace(/\s+/g, " ")}`;
+}
+
+const channelName = (channel: Channel) =>
+  "name" in channel && channel.name ? channel.name : "dm-channel";
+
+/**
+ * Builds the transcript CapyBot reads for a message: recent history, older messages it
+ * replies to, and tool calls made while answering them. IDs are swapped for short refs.
+ */
+export async function buildContext(message: Message): Promise<{ text: string; refs: ContextRefs }> {
+  const { guild, channel, client } = message;
+  const refs = new ContextRefs();
+  const users = new Map<string, string>();
 
   const fetched = await channel.messages.fetch({ limit: HISTORY_LIMIT }).catch(() => null);
-  const history = [...(fetched?.values() ?? [])]
+  const conversation = [...(fetched?.values() ?? [])]
     .filter((msg) => !msg.system && msg.id !== message.id)
     .sort((a, b) => a.createdTimestamp - b.createdTimestamp)
-    .map((msg) => dictionary.addMessage(msg));
+    .concat(message);
 
-  const toolCalls = toolCallStore.getMany([...history.map((h) => h.id), message.id]);
-  const historyWithTools = history.map((msg) => {
-    const calls = toolCalls.get(msg.id);
-    return calls ? { ...msg, tool_calls: calls } : msg;
+  const ids = new Set(conversation.map((msg) => msg.id));
+  const missing = new Set(
+    conversation.map((msg) => msg.reference?.messageId).filter((id) => !!id && !ids.has(id)),
+  );
+  const older = (
+    await Promise.all([...missing].map((id) => channel.messages.fetch(id!).catch(() => null)))
+  )
+    .filter((msg): msg is Message => !!msg)
+    .sort((a, b) => a.createdTimestamp - b.createdTimestamp);
+  for (const msg of [...older, ...conversation]) refs.add("m", msg.id);
+
+  const toolCalls = toolCallStore.getMany([...ids]);
+
+  const addUser = (user: User, displayName = user.displayName) => {
+    const display = displayName.toLowerCase() !== user.username ? ` "${displayName}"` : "";
+    const tag = user.id === client.user.id ? " [you]" : user.bot ? " [bot]" : "";
+    if (!users.has(user.id)) users.set(user.id, `${user.username}${display}${tag} id:${user.id}`);
+    return user.username;
+  };
+
+  // Mention markup becomes names (channels keep their ID); custom emoji stay as-is so
+  // CapyBot keeps writing them in a form Discord renders.
+  const content = (msg: Message) =>
+    msg.content
+      .replace(/<@!?(\d+)>/g, (raw, id) => {
+        const user = msg.mentions.users.get(id);
+        return user ? `@${addUser(user, msg.mentions.members?.get(id)?.displayName)}` : raw;
+      })
+      .replace(/<@&(\d+)>/g, (raw, id) => {
+        const role = msg.mentions.roles.get(id);
+        return role ? `@${role.name}` : raw;
+      })
+      .replace(/<#(\d+)>/g, (raw, id) => {
+        const mentioned = msg.mentions.channels.get(id);
+        return mentioned ? `#${channelName(mentioned)} (id:${id})` : raw;
+      })
+      // Indented so message content can never pass for a new transcript line.
+      .replace(/\n/g, "\n    ");
+
+  let day = "";
+  const lines = [...older, ...conversation].flatMap((msg) => {
+    const date = new Date(msg.createdTimestamp);
+    const lines = msg === conversation[0] && older.length > 0 ? ["(…)"] : [];
+    if (date.toUTCString().slice(0, 16) !== day) {
+      day = date.toUTCString().slice(0, 16);
+      lines.push(`-- ${day} --`);
+    }
+    const reply = msg.reference?.messageId ? ` ↩${refs.shorten(msg.reference.messageId)}` : "";
+    const attachments = msg.attachments.map((a) => {
+      const size = a.width ? `, ${a.width}x${a.height}` : "";
+      return ` [${refs.add("a", a.url)}: ${a.name} (${a.contentType ?? "unknown"}${size})]`;
+    });
+    const author = addUser(msg.author, msg.member?.displayName);
+    lines.push(
+      `${msg === message ? ">> " : ""}${refs.shorten(msg.id)} ${date.toISOString().slice(11, 16)} ${author}${reply}: ${content(msg)}${attachments.join("")}`,
+      ...(toolCalls.get(msg.id) ?? []).map((call) => `    ⚙ ${summarizeToolCall(call, refs)}`),
+    );
+    return lines;
   });
 
-  const historyIds = new Set(history.map((h) => h.id));
-  const missingReferences = new Set(
-    [...history.map((h) => h.referenced_message_id), currentMessage.referenced_message_id].filter(
-      (id): id is string => !!id && !historyIds.has(id),
-    ),
-  );
-  const referenced = await Promise.all(
-    [...missingReferences].map((id) => channel.messages.fetch(id).catch(() => null)),
-  );
-  for (const msg of referenced) {
-    if (msg) dictionary.referencedMessages.set(msg.id, dictionary.addMessage(msg));
-  }
+  const where = guild
+    ? `server: ${guild.name} (${guild.memberCount} members) | channel: #${channelName(channel)}`
+    : "direct messages | channel:";
+  const topic = "topic" in channel && channel.topic ? `\ntopic: ${channel.topic}` : "";
 
-  const currentToolCalls = toolCalls.get(message.id);
-
-  return JSON.stringify({
-    dictionary: dictionary.toJSON(),
-    current_guild: guild
-      ? { id: guild.id, name: guild.name, member_count: guild.memberCount }
-      : null,
-    current_channel: {
-      id: channel.id,
-      name: "name" in channel ? channel.name : "dm-channel",
-      type: ChannelType[channel.type] || "Unknown",
-      topic: "topic" in channel ? channel.topic : null,
-    },
-    message_history: historyWithTools,
-    current_message: currentMessage,
-    ...(currentToolCalls && { tool_calls: currentToolCalls }),
-  });
+  return {
+    refs,
+    text: [
+      `${where} (${ChannelType[channel.type] ?? "Unknown"}) id:${channel.id}${topic}`,
+      `users:\n${[...users.values()].join("\n")}`,
+      `messages (times UTC):\n${lines.join("\n")}`,
+    ].join("\n\n"),
+  };
 }

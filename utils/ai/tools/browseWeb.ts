@@ -54,7 +54,9 @@ export const createBrowseWebTool = () =>
     description:
       "Fetches content from a URL and returns it as Markdown (default) or raw HTML. Use this to browse websites, read documentation, check API responses, or look up information online. Results are limited by default but can be paginated with offset/limit parameters.",
     inputSchema: z.object({
-      url: z.url().describe("The full URL (including protocol) to fetch content from"),
+      url: z
+        .string()
+        .describe("The full URL (including protocol) or attachment ref (e.g. a1) to fetch"),
       format: z
         .enum(["markdown", "html"])
         .optional()

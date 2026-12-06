@@ -15,7 +15,7 @@ export const createGetServerMessageTool = (scope: ServerScope) =>
     description:
       "Get detailed information about a message by message ID. Provide channelId whenever possible for faster lookup.",
     inputSchema: z.object({
-      messageId: z.string().describe("The message ID to fetch"),
+      messageId: z.string().describe("The message ref (e.g. m12) or ID to fetch"),
       channelId: z
         .string()
         .optional()
