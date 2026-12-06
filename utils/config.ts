@@ -18,12 +18,10 @@ export const env = {
     return process.env.AI_BASE_URL || "";
   },
   get aiGlobalModel() {
-    return process.env.AI_GLOBAL_MODEL || "gemini-3-flash-preview";
+    return process.env.AI_GLOBAL_MODEL || "gemini-4-hydrogen";
   },
   get aiAttachmentModel() {
-    return (
-      process.env.AI_ATTACHMENT_MODEL || process.env.AI_GLOBAL_MODEL || "gemini-2.5-flash-lite"
-    );
+    return process.env.AI_ATTACHMENT_MODEL || process.env.AI_GLOBAL_MODEL || "gemini-4-hydrogen";
   },
   get devAuthSecret() {
     return process.env.DEV_AUTH_SECRET;
