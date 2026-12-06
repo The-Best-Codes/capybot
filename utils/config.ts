@@ -23,6 +23,17 @@ export const env = {
   get aiAttachmentModel() {
     return process.env.AI_ATTACHMENT_MODEL || process.env.AI_GLOBAL_MODEL || "gemini-4-hydrogen";
   },
+  /** Optional: none, minimal, low, medium, high or xhigh. Unset uses the model's default. */
+  get aiReasoningEffort() {
+    return (process.env.AI_REASONING_EFFORT || undefined) as
+      | "none"
+      | "minimal"
+      | "low"
+      | "medium"
+      | "high"
+      | "xhigh"
+      | undefined;
+  },
   get devAuthSecret() {
     return process.env.DEV_AUTH_SECRET;
   },
