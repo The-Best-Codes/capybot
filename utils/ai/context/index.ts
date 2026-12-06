@@ -19,7 +19,7 @@ export class ContextRefs {
   /** The value behind a ref, or the input unchanged. */
   resolve = (ref: string) => (/^[ma]\d+$/.test(ref.trim()) && this.map.get(ref.trim())) || ref;
   /** The ref for a value in the context, or the value unchanged. */
-  shorten = (value: string) => this.map.get(value) ?? value;
+  shorten = (value: string) => (/^[ma]\d+$/.test(value) ? value : (this.map.get(value) ?? value));
 }
 
 /** Replaces refs in tool arguments that may hold one. */
@@ -39,15 +39,15 @@ function summarizeToolCall(call: ToolCall, refs: ContextRefs): string {
   const args = Object.entries(call.input ?? {})
     .map(([k, v]) => `${k}=${JSON.stringify(typeof v === "string" ? refs.shorten(v) : v)}`)
     .join(" ");
-  const out = call.output as Record<string, any> | undefined;
+  const out = (call.output ?? null) as Record<string, any> | null;
   if (call.isError || out?.success === false) {
-    return `${call.toolName}(${args}) ✗ ${clip(String(call.error ?? out?.error), 150)}`;
+    return `${call.toolName}(${args}) ✗ ${clip(String(call.error ?? out?.error ?? out?.message), 150)}`;
   }
   const summary =
     call.toolName === "getAttachmentDescription"
-      ? clip(String(out?.summary), 400)
+      ? clip(String(out?.summary ?? ""), 400)
       : call.toolName === "browseWeb"
-        ? `${clip(String(out?.content), 300)} [page is ${out?.metadata?.totalLength} chars]`
+        ? `${clip(String(out?.content ?? ""), 300)} [page is ${out?.metadata?.totalLength} chars]`
         : call.toolName === "searchWeb"
           ? (out?.results ?? []).map((r: { url: string }) => r.url).join(", ")
           : clip(JSON.stringify(out), 200);
@@ -64,7 +64,7 @@ const channelName = (channel: Channel) =>
 export async function buildContext(message: Message): Promise<{ text: string; refs: ContextRefs }> {
   const { guild, channel, client } = message;
   const refs = new ContextRefs();
-  const users = new Map<string, string>();
+  const users = new Map<string, { handle: string; line: string }>();
 
   const fetched = await channel.messages.fetch({ limit: HISTORY_LIMIT }).catch(() => null);
   const conversation = [...(fetched?.values() ?? [])]
@@ -85,11 +85,19 @@ export async function buildContext(message: Message): Promise<{ text: string; re
 
   const toolCalls = toolCallStore.getMany([...ids]);
 
+  // Webhooks and bots can reuse any name (and proxy bots share one ID), so each
+  // id+name pair gets a unique handle: a second "bestcodes" becomes "bestcodes#2".
   const addUser = (user: User, displayName = user.displayName) => {
-    const display = displayName.toLowerCase() !== user.username ? ` "${displayName}"` : "";
-    const tag = user.id === client.user.id ? " [you]" : user.bot ? " [bot]" : "";
-    if (!users.has(user.id)) users.set(user.id, `${user.username}${display}${tag} id:${user.id}`);
-    return user.username;
+    const key = `${user.id}:${user.username}`;
+    if (!users.has(key)) {
+      const taken = new Set([...users.values()].map((u) => u.handle));
+      let handle = user.username;
+      for (let i = 2; taken.has(handle); i++) handle = `${user.username}#${i}`;
+      const display = displayName.toLowerCase() !== user.username ? ` "${displayName}"` : "";
+      const tag = user.id === client.user.id ? " [you]" : user.bot ? " [bot]" : "";
+      users.set(key, { handle, line: `${handle}${display}${tag} id:${user.id}` });
+    }
+    return users.get(key)!.handle;
   };
 
   // Mention markup becomes names (channels keep their ID); custom emoji stay as-is so
@@ -108,8 +116,8 @@ export async function buildContext(message: Message): Promise<{ text: string; re
         const mentioned = msg.mentions.channels.get(id);
         return mentioned ? `#${channelName(mentioned)} (id:${id})` : raw;
       })
-      // Indented so message content can never pass for a new transcript line.
-      .replace(/\n/g, "\n    ");
+      // Marked so message content can never pass for a transcript or tool line.
+      .replace(/\n/g, "\n    | ");
 
   let day = "";
   const lines = [...older, ...conversation].flatMap((msg) => {
@@ -141,7 +149,7 @@ export async function buildContext(message: Message): Promise<{ text: string; re
     refs,
     text: [
       `${where} (${ChannelType[channel.type] ?? "Unknown"}) id:${channel.id}${topic}`,
-      `users:\n${[...users.values()].join("\n")}`,
+      `users:\n${[...users.values()].map((u) => u.line).join("\n")}`,
       `messages (times UTC):\n${lines.join("\n")}`,
     ].join("\n\n"),
   };

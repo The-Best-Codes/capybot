@@ -1,3 +1,4 @@
+import { APICallError } from "ai";
 import { ChannelType, Client, Events, type Message } from "discord.js";
 import { respond } from "../utils/ai/respond";
 import { analytics } from "../utils/analytics/index";
@@ -81,7 +82,8 @@ export default {
         responseTime: Date.now() - start,
       });
     } catch (error) {
-      logger.error(`Error generating AI response: ${error}`);
+      const body = APICallError.isInstance(error) ? `\n${error.responseBody}` : "";
+      logger.error(`Error generating AI response: ${error}${body}`);
       analytics.trackMessage({
         ...base,
         responseGenerated: false,
